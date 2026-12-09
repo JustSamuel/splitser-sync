@@ -15,14 +15,14 @@ permissions:
 
 jobs:
   versioning:
-    uses: GEWIS/actions/.github/workflows/versioning.yml@00d200d2d7d17ad3d58c7ec3464c7d2ecff2d814 # v1
+    uses: GEWIS/actions/.github/workflows/versioning.yml@c94ba2b35171f763056d7f66b72ced042d1f8c9f # v1
     permissions:
       contents: write
       pull-requests: write
       issues: write
 
   release:
-    uses: GEWIS/actions/.github/workflows/docker-release-ghcr.yml@00d200d2d7d17ad3d58c7ec3464c7d2ecff2d814 # v1
+    uses: GEWIS/actions/.github/workflows/docker-release-ghcr.yml@c94ba2b35171f763056d7f66b72ced042d1f8c9f # v1
     needs: versioning
     if: ${{ needs.versioning.outputs.next-version != '' }}
     permissions:
