@@ -10,6 +10,14 @@ type Row = {
   reconciled?: boolean;
   transfer_id?: string | null;
   starting_balance_flag?: boolean;
+  date?: string;
+};
+type Share = {
+  id: string;
+  imported_id: string;
+  amount: number;
+  date: string;
+  subtransactions: { amount: number; category?: string }[];
 };
 type Account = { name: string; balance: number; rows: Row[] };
 
@@ -38,7 +46,10 @@ function fake({
   bankResult,
   rows = [],
   others = [],
+  shares,
 }: {
+  /** Existing rows of an on-budget `Shares` account; unset leaves it out. */
+  shares?: Share[];
   rows?: Row[];
   tracker?: number;
   mirror?: number;
@@ -56,6 +67,7 @@ function fake({
     budgeted: 0,
     reported,
     lastSync: 'before',
+    shares,
   };
   // Ids differ from names so code that confuses the two fails.
   const byId = (id: string) =>
@@ -77,6 +89,16 @@ function fake({
           last_sync: state.lastSync,
           bank_sync_status: 'success',
         },
+        ...(state.shares
+          ? [
+              {
+                id: 'id-Shares',
+                name: 'Shares',
+                offbudget: false,
+                balance_current: 0,
+              },
+            ]
+          : []),
       ];
     },
     async runBankSync() {
@@ -107,6 +129,7 @@ function fake({
       };
     },
     async getTransactions(id) {
+      if (id === 'id-Shares') return state.shares!;
       return byId(id).rows;
     },
     async getAccountBalance(id) {
@@ -117,6 +140,20 @@ function fake({
     },
     async addTransactions(id, rows) {
       calls.push(['add', id, rows]);
+      if (id === 'id-Shares') {
+        for (const row of rows as unknown as Share[]) {
+          assert.equal(row.amount, 0);
+          assert.equal(
+            row.subtransactions.reduce((sum, line) => sum + line.amount, 0),
+            0,
+            'a share splits €0',
+          );
+          state.shares!.push(row);
+          for (const line of row.subtransactions)
+            if (line.category === 'tracker') state.tracker += line.amount;
+        }
+        return;
+      }
       const account = byId(id);
       account.balance += rows[0]!.amount as number;
       account.rows.push({
@@ -548,4 +585,316 @@ test('a starting balance that does not explain the drift is refused', async () =
     others: [partner(-40, [starting(-39)])],
   });
   await assert.rejects(runAll(backend, both(100, -40)), /does not equal minus/);
+});
+
+// Shares: one €0 split per Splitser row, tracker line plus uncategorized line.
+
+const withShares = { ...config, sharesAccountName: 'Shares' };
+const runShares = (
+  backend: ReturnType<typeof fake>,
+  mirrors: Mirror[],
+  apply = true,
+  extra: Partial<typeof withShares> & { sharesSince?: string } = {},
+) =>
+  reconcileWithActual({
+    mirrors,
+    apply,
+    api: backend.api,
+    config: { ...withShares, ...extra },
+  });
+const mine = (amount: number) => [
+  { accountName: 'Mirror', source: source(amount) },
+];
+const shareOf = (row: Row, account = 'Mirror'): Share => ({
+  id: `share-${row.id}`,
+  imported_id: `splitser-share:${row.id}`,
+  amount: 0,
+  date: row.date ?? '2026-01-01',
+  subtransactions: [
+    { amount: -row.amount, category: 'tracker' },
+    { amount: row.amount },
+  ],
+});
+const shareCalls = (backend: ReturnType<typeof fake>) =>
+  backend.calls.filter(
+    (call) =>
+      Array.isArray(call) && call[0] === 'add' && call[1] === 'id-Shares',
+  ) as [string, string, Record<string, unknown>[]][];
+
+test('a new Splitser row gets a €0 split and the budget does not move', async () => {
+  const row = imported('a', -1000, { date: '2025-12-30' });
+  const backend = fake({
+    mirror: 9000,
+    tracker: -10000,
+    rows: [adjustment(10000), row],
+    shares: [],
+  });
+  const result = await runShares(backend, mine(9000));
+  assert.equal(result.verified, true);
+  assert.equal(result.trackerBudgetChange, null);
+  assert.equal(backend.state.tracker, -9000);
+  assert.equal(backend.state.budgeted, 0);
+  const [[, , added]] = shareCalls(backend) as [
+    [string, string, Record<string, unknown>[]],
+  ];
+  assert.deepEqual(added, [
+    {
+      id: added[0]!.id,
+      date: '2025-12-30',
+      amount: 0,
+      payee: null,
+      notes: null,
+      imported_id: 'splitser-share:a',
+      cleared: true,
+      subtransactions: [
+        { amount: 1000, category: 'tracker', notes: 'Mirror' },
+        { amount: -1000, notes: null },
+      ],
+    },
+  ]);
+  assert.equal(row.reconciled, true);
+  const replay = await runShares(backend, mine(9000));
+  assert.deepEqual(replay.shares!.rows, [], 'replay books no second share');
+  assert.equal(replay.trackerBudgetChange, null);
+});
+
+test('without a shares account nothing changes: the budget absorbs the row', async () => {
+  const backend = fake({
+    mirror: 9000,
+    tracker: -10000,
+    rows: [adjustment(10000), imported('a', -1000)],
+  });
+  const result = await run(backend, true, 9000);
+  assert.equal(result.shares, null);
+  assert.equal(result.trackerBudgetChange!.to, 1000);
+});
+
+test('shares and the adjustment together: only the adjustment moves the budget', async () => {
+  const backend = fake({
+    mirror: 9000,
+    tracker: -10000,
+    rows: [adjustment(10000), imported('a', -1000)],
+    shares: [],
+  });
+  // Splitser says 8500: 500 more changed than the imported row explains.
+  const result = await runShares(backend, mine(8500));
+  assert.equal(result.accounts[0]!.adjustment!.amount, -500);
+  assert.equal(result.trackerBudgetChange!.to, 500);
+  assert.equal(backend.state.tracker, -8500);
+  assert.equal(result.verified, true);
+});
+
+test('a share booked by a run that stopped early is not booked twice', async () => {
+  const row = imported('a', -1000);
+  const backend = fake({
+    mirror: 9000,
+    // The share's tracker line already landed; the row was never marked.
+    tracker: -10000 + 1000,
+    rows: [adjustment(10000), row],
+    shares: [shareOf(row)],
+  });
+  const result = await runShares(backend, mine(9000));
+  assert.equal(result.verified, true);
+  assert.deepEqual(shareCalls(backend), []);
+  assert.equal(result.trackerBudgetChange, null);
+  assert.equal(row.reconciled, true);
+});
+
+test('a share booked before a newly linked account was reconciled still lets its starting balance in', async () => {
+  // A run booked p's share and stopped; Actual's starting balance must still
+  // explain the gap once that share is allowed for.
+  const p = imported('p', 30);
+  const backend = fake({
+    tracker: -100 - 30,
+    others: [partner(-40, [starting(-70), p])],
+    bankResult: { newTransactions: ['start', 'p'] },
+    shares: [shareOf(p, 'Partner')],
+  });
+  const result = await runShares(backend, both(100, -40));
+  assert.equal(result.verified, true);
+  assert.deepEqual(shareCalls(backend), []);
+  assert.equal(backend.state.tracker, -60);
+  // Only the starting balance, which gets no share, moves the budget.
+  assert.equal(backend.state.budgeted, 70);
+  assert.deepEqual(
+    backend.state.mirrors[1]!.rows.map((entry) => entry.reconciled),
+    [true, true],
+  );
+});
+
+test('one expense in both accounts gives two shares that cancel on the tracker', async () => {
+  const backend = fake({
+    mirror: 1500,
+    tracker: 0,
+    rows: [imported('mine', 1500)],
+    others: [partner(-1500, [imported('theirs', -1500)])],
+    shares: [],
+  });
+  const result = await runShares(backend, both(1500, -1500));
+  assert.equal(result.verified, true);
+  assert.deepEqual(
+    result.shares!.rows.map(({ account, amount }) => [account, amount]),
+    [
+      ['Mirror', 1500],
+      ['Partner', -1500],
+    ],
+  );
+  assert.equal(result.shares!.amount, 0);
+  assert.equal(backend.state.tracker, 0);
+});
+
+test('starting balances, adjustments and transfers get no share', async () => {
+  const backend = fake({
+    tracker: -100,
+    rows: [adjustment(100)],
+    others: [
+      partner(-40, [
+        starting(-70),
+        imported('p', 30),
+        imported('moved', 25, { transfer_id: 'x' }),
+      ]),
+    ],
+    shares: [],
+  });
+  // The transfer row left the account again through its counterpart.
+  backend.state.mirrors[1]!.balance = -40;
+  const result = await runShares(backend, both(100, -40));
+  assert.equal(result.verified, true);
+  assert.deepEqual(
+    result.shares!.rows.map(({ account, amount }) => [account, amount]),
+    [['Partner', 30]],
+  );
+  assert.equal(backend.state.tracker, -60);
+});
+
+test('sharesSince backfills reconciled rows and the budget pays for it', async () => {
+  const old = imported('old', -2000, { reconciled: true, date: '2025-11-30' });
+  const recent = imported('recent', -500, {
+    reconciled: true,
+    date: '2025-12-02',
+  });
+  const backend = fake({
+    mirror: 7500,
+    tracker: -7500,
+    rows: [adjustment(10000), old, recent],
+    shares: [],
+  });
+  const result = await runShares(backend, mine(7500), true, {
+    sharesSince: '2025-12-01',
+  });
+  assert.equal(result.verified, true);
+  assert.deepEqual(
+    result.shares!.rows.map((row) => row.date),
+    ['2025-12-02'],
+  );
+  // The share put +5 on the tracker, so the budget gives 5 back.
+  assert.equal(result.trackerBudgetChange!.to, -500);
+  assert.equal(backend.state.tracker, -7500);
+});
+
+test('a dry run lists the shares and writes nothing', async () => {
+  const backend = fake({
+    mirror: 9000,
+    tracker: -10000,
+    rows: [adjustment(10000), imported('a', -1000)],
+    shares: [],
+  });
+  const result = await runShares(backend, mine(9000), false);
+  assert.equal(result.shares!.rows.length, 1);
+  assert.equal(result.trackerBudgetChange, null);
+  assert.deepEqual(backend.calls, []);
+});
+
+test('a missing or off-budget shares account is refused', async () => {
+  await assert.rejects(
+    runShares(fake(), mine(100)),
+    /on-budget shares account not found/,
+  );
+  await assert.rejects(
+    runShares(fake({ shares: [] }), mine(100), true, {
+      sharesAccountName: 'Mirror',
+    }),
+    /on-budget shares account not found/,
+  );
+});
+
+test('random histories with shares: tracker = -total, one share per row, budget moves only for adjustments', async () => {
+  let seed = 7;
+  const random = (max: number) => {
+    seed = (seed * 1103515245 + 12345) % 2 ** 31;
+    return Math.floor(seed / 65536) % max;
+  };
+  const sum = (values: number[]) => values.reduce((a, b) => a + b, 0);
+  const seen = { crashed: 0, adjusted: 0, plain: 0, severalAccounts: 0 };
+  for (let round = 0; round < 300; round++) {
+    const shares: Share[] = [];
+    let crashedShares = 0;
+    const accounts = Array.from({ length: 1 + random(3) }, (_, index) => {
+      const start = random(50000) - 10000;
+      const imports = Array.from({ length: random(4) }, (_, row) =>
+        imported(`r${round}-${index}-${row}`, random(4000) - 2000),
+      );
+      // Some rows already got their share from a run that stopped early.
+      for (const row of imports)
+        if (random(4) === 0) {
+          shares.push(shareOf(row));
+          crashedShares += row.amount;
+        }
+      const balance = start + sum(imports.map((row) => row.amount));
+      return {
+        name: index === 0 ? 'Mirror' : `Partner ${index}`,
+        start,
+        rows: [adjustment(start, `adjustment-${index}`), ...imports],
+        imports,
+        balance,
+        wanted: random(2) === 0 ? balance : random(60000) - 20000,
+      };
+    });
+    const [first, ...others] = accounts;
+    const backend = fake({
+      mirror: first!.balance,
+      rows: first!.rows,
+      others: others.map(({ name, balance, rows }) => ({
+        name,
+        balance,
+        rows,
+      })),
+      tracker: -sum(accounts.map((account) => account.start)) - crashedShares,
+      shares,
+    });
+    const mirrors = accounts.map((account, index) => ({
+      accountName: account.name,
+      source: source(account.wanted, `list-${index}`),
+    }));
+    const total = sum(accounts.map((account) => account.wanted));
+    const result = await runShares(backend, mirrors);
+    assert.equal(
+      backend.state.tracker,
+      0 - total,
+      'tracker equals minus total',
+    );
+    const adjustmentTotal = sum(
+      result.accounts.map((account) => account.adjustment?.amount ?? 0),
+    );
+    assert.equal(
+      backend.state.budgeted,
+      0 - adjustmentTotal,
+      'budget moves only for adjustments',
+    );
+    const rows = accounts.flatMap((account) => account.imports);
+    assert.deepEqual(
+      backend.state.shares!.map((share) => share.imported_id).sort(),
+      rows.map((row) => `splitser-share:${row.id}`).sort(),
+      'exactly one share per Splitser row',
+    );
+    const replay = await runShares(backend, mirrors);
+    assert.deepEqual(replay.shares!.rows, [], 'replay books no shares');
+    assert.equal(replay.trackerBudgetChange, null, 'replay moves no budget');
+    if (crashedShares !== 0) seen.crashed++;
+    if (adjustmentTotal !== 0) seen.adjusted++;
+    else seen.plain++;
+    if (accounts.length > 1) seen.severalAccounts++;
+  }
+  for (const [name, count] of Object.entries(seen))
+    assert.ok(count >= 20, `generator stopped covering ${name} (${count})`);
 });

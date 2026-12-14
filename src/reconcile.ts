@@ -19,6 +19,13 @@ export interface Mirror {
 export interface ReconcileConfig {
   trackerName: string;
   bankNames: string[];
+  /**
+   * On-budget account that receives one €0 split per Splitser row: one line
+   * on the tracker, the other uncategorized. Unset turns shares off.
+   */
+  sharesAccountName?: string | undefined;
+  /** Book shares for rows dated on or after this day, even reconciled ones. */
+  sharesSince?: string | undefined;
   today: string;
   month: string;
   id: () => string;
@@ -46,12 +53,17 @@ interface ActualRow {
   id: string;
   imported_id?: string;
   amount?: number;
+  date?: string;
+  payee?: string | null;
+  notes?: string | null;
   reconciled?: boolean;
   transfer_id?: string | null;
   starting_balance_flag?: boolean;
 }
 
 const ADJUSTMENT_ID = 'splitser:balance:current';
+/** Prefix of a share's imported id; the rest is the Splitser row's own id. */
+export const SHARE_PREFIX = 'splitser-share:';
 
 /** The slice of the Actual API that reconciliation uses. */
 export interface ActualApi {
@@ -111,6 +123,12 @@ export interface ReconcilePlan {
     budgetedBefore: number;
   };
   trackerBudgetChange: { month: string; from: number; to: number } | null;
+  /** €0 splits to add to the shares account, one per Splitser row. */
+  shares: {
+    account: string;
+    rows: { account: string; date: string; amount: number }[];
+    amount: number;
+  } | null;
   bankAccounts: string[];
   bankSync: { newTransactions?: unknown[] } | null;
   date?: string;
@@ -156,6 +174,16 @@ export async function reconcileWithActual({
   );
   if (apply && bankAccounts.length === 0)
     fail('Set ACTUAL_BANK_ACCOUNTS before enabling writes');
+  const sharesAccount =
+    config.sharesAccountName === undefined
+      ? undefined
+      : (accounts.find(
+          (entry) =>
+            entry.name === config.sharesAccountName && !entry.offbudget,
+        ) ??
+        fail(
+          `Actual on-budget shares account not found: ${JSON.stringify(config.sharesAccountName)}`,
+        ));
 
   const snapshotBanks = async () =>
     Object.fromEntries(
@@ -236,6 +264,7 @@ export async function reconcileWithActual({
     const before = await api.getAccountBalance(target.account.id);
     states.push({
       ...target,
+      rows,
       startingRows: rows.filter(
         (row) =>
           row.starting_balance_flag && !row.reconciled && !row.transfer_id,
@@ -255,12 +284,45 @@ export async function reconcileWithActual({
   const total = sum(states.map((state) => state.source.amount));
   const trackerBefore = tracker.balance;
   const trackerChange = -total - trackerBefore;
+
+  // A share moves the tracker by minus its row, so a row that already has one
+  // is no longer waiting for the tracker, and the budget change shrinks by
+  // every share booked now.
+  const booked = new Set(
+    sharesAccount
+      ? (
+          await api.getTransactions(
+            sharesAccount.id,
+            '0000-01-01',
+            '9999-12-31',
+          )
+        ).flatMap((row) =>
+          row.imported_id?.startsWith(SHARE_PREFIX) ? [row.imported_id] : [],
+        )
+      : [],
+  );
+  const isSplitserRow = (row: ActualRow) =>
+    Boolean(
+      row.imported_id?.startsWith('splitser:') &&
+      row.imported_id !== ADJUSTMENT_ID &&
+      !row.transfer_id &&
+      !row.starting_balance_flag,
+    );
+  const hasShare = (row: ActualRow) => booked.has(SHARE_PREFIX + row.id);
+  const sharedBefore = sum(
+    states
+      .flatMap((state) => state.newImports)
+      .filter((row) => isSplitserRow(row) && hasShare(row))
+      .map((row) => row.amount ?? 0),
+  );
+
   // Actual's first sync of an empty linked account also adds a starting balance
   // row without an imported id. Count such rows only when they explain the gap
   // exactly, so a starting balance the tracker already covers is left alone.
   const gap =
     sum(states.map((state) => state.before - state.importedAmount)) +
-    trackerBefore;
+    trackerBefore +
+    sharedBefore;
   let subsets: { state: (typeof states)[number]; row: ActualRow }[][] = [[]];
   for (const state of states)
     for (const row of state.startingRows)
@@ -278,10 +340,27 @@ export async function reconcileWithActual({
     state.importedAmount += row.amount ?? 0;
   }
   const newImports = states.flatMap((state) => state.newImports);
+  const toShare = sharesAccount
+    ? states.flatMap((state) =>
+        state.rows
+          .filter(
+            (row) =>
+              isSplitserRow(row) &&
+              !hasShare(row) &&
+              (config.sharesSince === undefined
+                ? !row.reconciled
+                : (row.date ?? '') >= config.sharesSince),
+          )
+          .map((row) => ({ state, row })),
+      )
+    : [];
+  const sharedNow = sum(toShare.map(({ row }) => row.amount ?? 0));
+  const budgetChange = trackerChange + sharedNow;
+
   if (
     apply &&
     sum(states.map((state) => state.before)) + trackerBefore !==
-      sum(states.map((state) => state.importedAmount))
+      sum(states.map((state) => state.importedAmount)) - sharedBefore
   ) {
     fail(
       `${config.trackerName} does not equal minus ${states.map((state) => state.accountName).join(' + ')} (allowing for ${newImports.length} new imported row(s)); fix the existing drift before reconciling`,
@@ -315,13 +394,24 @@ export async function reconcileWithActual({
       budgetedBefore: tracker.budgeted,
     },
     trackerBudgetChange:
-      trackerChange === 0
+      budgetChange === 0
         ? null
         : {
             month: config.month,
             from: tracker.budgeted,
-            to: tracker.budgeted + trackerChange,
+            to: tracker.budgeted + budgetChange,
           },
+    shares: sharesAccount
+      ? {
+          account: sharesAccount.name,
+          rows: toShare.map(({ state, row }) => ({
+            account: state.accountName,
+            date: row.date ?? config.today,
+            amount: row.amount ?? 0,
+          })),
+          amount: sharedNow,
+        }
+      : null,
     bankAccounts: Object.keys(banksBefore),
     bankSync,
   };
@@ -329,7 +419,8 @@ export async function reconcileWithActual({
   if (
     apply &&
     (states.some((state) => state.delta !== 0) ||
-      trackerChange !== 0 ||
+      budgetChange !== 0 ||
+      toShare.length > 0 ||
       newImports.length > 0)
   ) {
     for (const { account, source, existing, delta } of states) {
@@ -353,11 +444,32 @@ export async function reconcileWithActual({
           },
         ]);
     }
-    if (trackerChange !== 0)
+    if (sharesAccount && toShare.length > 0)
+      await api.addTransactions(
+        sharesAccount.id,
+        toShare.map(({ state, row }) => ({
+          id: config.id(),
+          date: row.date ?? config.today,
+          amount: 0,
+          payee: row.payee ?? null,
+          notes: row.notes ?? null,
+          imported_id: SHARE_PREFIX + row.id,
+          cleared: true,
+          subtransactions: [
+            {
+              amount: -(row.amount ?? 0),
+              category: tracker.id,
+              notes: state.accountName,
+            },
+            { amount: row.amount ?? 0, notes: row.notes ?? null },
+          ],
+        })),
+      );
+    if (budgetChange !== 0)
       await api.setBudgetAmount(
         config.month,
         tracker.id,
-        tracker.budgeted + trackerChange,
+        tracker.budgeted + budgetChange,
       );
     for (const row of newImports)
       await api.updateTransaction(row.id, { reconciled: true });
@@ -372,7 +484,7 @@ export async function reconcileWithActual({
         .find((entry) => entry.id === tracker.id);
       return (
         current?.balance === -total &&
-        current?.budgeted === tracker.budgeted + trackerChange
+        current?.budgeted === tracker.budgeted + budgetChange
       );
     });
     if (JSON.stringify(banksBefore) !== JSON.stringify(await snapshotBanks())) {

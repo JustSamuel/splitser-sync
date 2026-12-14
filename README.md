@@ -67,6 +67,7 @@ Fill in `.env`:
 | `ACTUAL_ACCOUNT`                      | Name of the off-budget account if it isn't `Splitser`                            |
 | `ACTUAL_TRACKER_CATEGORY`             | Name of the category if it isn't `Advances`                                      |
 | `ACTUAL_TIMEZONE`                     | Used to date the adjustment. Defaults to `Europe/Amsterdam`                      |
+| `ACTUAL_SHARES_ACCOUNT`               | Optional on-budget account for [shares](#book-each-share-on-budget)              |
 
 Only EUR lists work. Anything else stops the run with an error. The rest of `.env.example` is optional tuning.
 
@@ -141,6 +142,25 @@ A few things worth knowing:
 - Actual never rewrites a row it already imported. If someone edits or deletes an old expense in Splitser, the difference goes into the adjustment row at the next reconcile.
 - Don't use Actual's own _Reconcile_ button on this account. Reconcile here uses that flag to tell new rows from handled ones.
 - To go back, unlink the account in Actual and run `pnpm reconcile`.
+
+## Book each share on budget
+
+By default your share of an expense only moves `Advances`, so _To Budget_ pays for it and none of your spending categories show it. Set `ACTUAL_SHARES_ACCOUNT` to an on-budget account, say `Splitser shares` (create it with starting balance 0), and reconcile adds one €0 transaction there per Splitser row, split in two:
+
+| Line | Amount        | Category                 |
+| ---- | ------------- | ------------------------ |
+| 1    | minus the row | `Advances`               |
+| 2    | the row       | none, for you to fill in |
+
+Line 1 moves `Advances` exactly as far as the row moved the off-budget account, so the budget doesn't change for it. Categorize line 2, for example to `Groceries`, and the expense shows up where you spend it. The shares account always stays at €0.
+
+- A row that's your share of someone else's expense (negative) becomes an expense in the category you pick.
+- A row for something you paid (positive, what the others owe you) becomes a refund in that category, which nets the full bank payment down to your share.
+- An expense between two accounts you both reconcile gives two shares that cancel. Put both line 2s in the same category.
+- Only rows reconcile hasn't handled yet get a share. To also book older rows, set `ACTUAL_SHARES_SINCE=YYYY-MM-DD`; the budget pays the `Advances` side once.
+- Change only line 2. Editing or deleting line 1 or the whole share makes the next run stop with the drift error.
+
+The dry run lists the shares it would add.
 
 ## More than one Splitser account
 

@@ -104,6 +104,8 @@ export async function reconcile({
           .split(',')
           .map((name) => name.trim())
           .filter(Boolean),
+        sharesAccountName: process.env.ACTUAL_SHARES_ACCOUNT || undefined,
+        sharesSince: process.env.ACTUAL_SHARES_SINCE || undefined,
         id: randomUUID,
       },
     });
@@ -120,8 +122,18 @@ export async function reconcile({
           `Actual ${name}: ${eur(before)}; proposed correction: ${eur(adjustment?.amount || 0)}`,
         );
       }
+      if (plan.shares) {
+        console.log(
+          `Shares in ${plan.shares.account}: ${plan.shares.rows.length} new €0 split(s), ${trackerName} line ${eur(-plan.shares.amount)}`,
+        );
+        for (const row of plan.shares.rows)
+          console.log(`  ${row.date} ${row.account}: ${eur(row.amount)}`);
+      }
       console.log(
-        `${trackerName} ${month}: ${eur(plan.tracker.before)} -> ${eur(plan.tracker.after)}`,
+        `${trackerName} ${month}: ${eur(plan.tracker.before)} -> ${eur(plan.tracker.after)}` +
+          (plan.trackerBudgetChange
+            ? ` (budgeted ${eur(plan.trackerBudgetChange.from)} -> ${eur(plan.trackerBudgetChange.to)})`
+            : ''),
       );
       console.log(
         apply
