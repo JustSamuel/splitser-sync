@@ -29,9 +29,9 @@
   "devDependencies": {
     "@commitlint/cli": "^21.3.0",
     "@commitlint/config-conventional": "^21.3.0",
-    "@types/node": "^24.19.4",
+    "@types/node": "^24.19.5",
     "prettier": "^3.10.3",
-    "typescript": "^5.9.3",
+    "typescript": "^7.1.2",
     "husky": "^9.1.7",
     "lint-staged": "^17.7.0"
   }
